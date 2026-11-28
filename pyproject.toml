@@ -15,3 +15,9 @@ dev = [
     "pytest-cov>=7.1.0",
     "pytest-django>=4.14.0",
 ]
+
+[tool.pytest.ini_options]
+DJANGO_SETTINGS_MODULE = "config.settings"
+python_files = ["test_*.py", "*_test.py"]
+testpaths = ["tests", "apps"]
+addopts = "-ra"

@@ -48,6 +48,7 @@ INSTALLED_APPS = [
     'apps.users.apps.UsersConfig',
     'apps.ledger.apps.LedgerConfig',
     'apps.wallets.apps.WalletsConfig',
+    'apps.payments.apps.PaymentsConfig',
 ]
 
 MIDDLEWARE = [

@@ -30,3 +30,6 @@ media/
 # IDE and OS
 .idea/
 .DS_Store
+
+# Local development scripts
+/scripts/
