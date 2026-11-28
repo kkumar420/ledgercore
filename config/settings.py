@@ -46,6 +46,8 @@ INSTALLED_APPS = [
 
     # LedgerCore apps
     'apps.users.apps.UsersConfig',
+    'apps.ledger.apps.LedgerConfig',
+    'apps.wallets.apps.WalletsConfig',
 ]
 
 MIDDLEWARE = [
