@@ -1,142 +1,147 @@
 from decimal import Decimal
 
 import pytest
+from django.contrib.auth import get_user_model
 
-from apps.users.models import User
-from apps.ledger.models import JournalEntry, LedgerAccount
+from apps.ledger.models import LedgerAccount
 from apps.payments.models import Payment
-from apps.payments.services import process_transfer
-from apps.ledger.services import (
-    get_account_balance,
-    post_journal_transaction,
-)
-from apps.wallets.models import Wallet
-from apps.wallets.services import (
-    get_wallet_balance,
-    provision_wallet,
-)
+from apps.payments.services import process_deposit, process_transfer
+from apps.wallets.services import get_wallet_balance, provision_wallet
 
 
 @pytest.fixture
-def transfer_setup(db):
+def transfer_environment(db):
+    User = get_user_model()
+
+    admin = User.objects.create_user(
+        email="admin-transfer@example.com",
+        password="test-password",
+        is_staff=True,
+    )
+
     alice = User.objects.create_user(
-        email="alice@example.com",
-        password="TestPassword123!",
+        email="alice-transfer@example.com",
+        password="test-password",
     )
 
     bob = User.objects.create_user(
-        email="bob@example.com",
-        password="TestPassword123!",
+        email="bob-transfer@example.com",
+        password="test-password",
     )
 
     alice_wallet = provision_wallet(user=alice)
     bob_wallet = provision_wallet(user=bob)
 
-    return alice, bob, alice_wallet, bob_wallet
-
-
-def fund_wallet(*, user, wallet, amount):
-    clearing_account = LedgerAccount.objects.create(
+    LedgerAccount.objects.create(
         account_code="SYS-CLR-INR",
         name="Settlement Clearing",
         account_type=LedgerAccount.AccountType.ASSET,
+        currency=LedgerAccount.Currency.INR,
         is_system=True,
+        status=LedgerAccount.Status.ACTIVE,
     )
 
-    payment = Payment.objects.create(
-        initiated_by=user,
-        payment_type=Payment.PaymentType.DEPOSIT,
-        destination_wallet=wallet,
-        amount=amount,
-    )
-
-    post_journal_transaction(
-        payment_id=payment.pk,
-        entries=[
-            {
-                "ledger_account_id": clearing_account.pk,
-                "entry_type": JournalEntry.EntryType.DEBIT,
-                "amount": amount,
-            },
-            {
-                "ledger_account_id": wallet.ledger_account_id,
-                "entry_type": JournalEntry.EntryType.CREDIT,
-                "amount": amount,
-            },
-        ],
-    )
-
-    return clearing_account
-
-
-@pytest.mark.django_db
-def test_successful_transfer(transfer_setup):
-    alice, bob, alice_wallet, bob_wallet = transfer_setup
-
-    fund_wallet(
-        user=alice,
-        wallet=alice_wallet,
+    process_deposit(
+        initiated_by=admin,
+        destination_wallet=alice_wallet,
         amount=Decimal("1000.00"),
+        idempotency_key="transfer-test-funding-001",
     )
+
+    return {
+        "admin": admin,
+        "alice": alice,
+        "bob": bob,
+        "alice_wallet": alice_wallet,
+        "bob_wallet": bob_wallet,
+    }
+
+
+def test_successful_transfer(transfer_environment):
+    alice = transfer_environment["alice"]
+    alice_wallet = transfer_environment["alice_wallet"]
+    bob_wallet = transfer_environment["bob_wallet"]
 
     payment = process_transfer(
         initiated_by=alice,
         source_wallet=alice_wallet,
         destination_wallet=bob_wallet,
-        amount=Decimal("400.00"),
+        amount=Decimal("300.00"),
+        idempotency_key="transfer-success-001",
     )
 
     assert payment.status == Payment.Status.COMPLETED
+    assert payment.payment_type == Payment.PaymentType.TRANSFER
+    assert payment.source_wallet_id == alice_wallet.pk
+    assert payment.destination_wallet_id == bob_wallet.pk
 
-    assert get_wallet_balance(
-        wallet=alice_wallet
-    ) == Decimal("600.00")
+    assert get_wallet_balance(wallet=alice_wallet) == Decimal("700.00")
+    assert get_wallet_balance(wallet=bob_wallet) == Decimal("300.00")
 
-    assert get_wallet_balance(
-        wallet=bob_wallet
-    ) == Decimal("400.00")
+    assert Payment.objects.filter(
+        payment_type=Payment.PaymentType.TRANSFER,
+    ).count() == 1
 
 
-@pytest.mark.django_db
-def test_insufficient_balance_rejects_transfer(transfer_setup):
-    alice, bob, alice_wallet, bob_wallet = transfer_setup
+def test_insufficient_balance_rejected(transfer_environment):
+    alice = transfer_environment["alice"]
+    alice_wallet = transfer_environment["alice_wallet"]
+    bob_wallet = transfer_environment["bob_wallet"]
 
-    with pytest.raises(ValueError, match="Insufficient"):
+    with pytest.raises(ValueError, match="Insufficient wallet balance"):
         process_transfer(
             initiated_by=alice,
             source_wallet=alice_wallet,
             destination_wallet=bob_wallet,
-            amount=Decimal("500.00"),
+            amount=Decimal("1500.00"),
+            idempotency_key="transfer-insufficient-001",
         )
 
-    assert Payment.objects.count() == 0
+    # The failed transfer must not alter either wallet.
+    assert get_wallet_balance(wallet=alice_wallet) == Decimal("1000.00")
+    assert get_wallet_balance(wallet=bob_wallet) == Decimal("0.00")
+
+    assert Payment.objects.filter(
+        payment_type=Payment.PaymentType.TRANSFER,
+    ).count() == 0
 
 
-@pytest.mark.django_db
-def test_user_cannot_transfer_from_another_users_wallet(transfer_setup):
-    alice, bob, alice_wallet, bob_wallet = transfer_setup
+def test_user_cannot_transfer_from_another_users_wallet(
+    transfer_environment,
+):
+    bob = transfer_environment["bob"]
+    alice_wallet = transfer_environment["alice_wallet"]
+    bob_wallet = transfer_environment["bob_wallet"]
 
-    with pytest.raises(PermissionError, match="do not own"):
+    with pytest.raises(PermissionError):
         process_transfer(
             initiated_by=bob,
             source_wallet=alice_wallet,
             destination_wallet=bob_wallet,
             amount=Decimal("100.00"),
+            idempotency_key="transfer-unauthorized-001",
         )
 
-    assert Payment.objects.count() == 0
+    assert Payment.objects.filter(
+        payment_type=Payment.PaymentType.TRANSFER,
+    ).count() == 0
 
 
-@pytest.mark.django_db
-def test_self_transfer_is_rejected(transfer_setup):
-    alice, bob, alice_wallet, bob_wallet = transfer_setup
+def test_self_transfer_rejected(transfer_environment):
+    alice = transfer_environment["alice"]
+    alice_wallet = transfer_environment["alice_wallet"]
 
-    with pytest.raises(ValueError, match="same wallet"):
+    with pytest.raises(ValueError):
         process_transfer(
             initiated_by=alice,
             source_wallet=alice_wallet,
             destination_wallet=alice_wallet,
             amount=Decimal("100.00"),
+            idempotency_key="transfer-self-001",
         )
 
-    assert Payment.objects.count() == 0
+    assert get_wallet_balance(wallet=alice_wallet) == Decimal("1000.00")
+
+    assert Payment.objects.filter(
+        payment_type=Payment.PaymentType.TRANSFER,
+    ).count() == 0

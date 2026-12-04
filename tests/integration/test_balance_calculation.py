@@ -1,107 +1,103 @@
 from decimal import Decimal
 
 import pytest
+from django.contrib.auth import get_user_model
 
-from apps.users.models import User
 from apps.ledger.models import (
     JournalEntry,
     JournalTransaction,
     LedgerAccount,
 )
-from apps.wallets.models import Wallet
+from apps.ledger.services import get_account_balance
 from apps.payments.models import Payment
-
-from apps.wallets.services import (
-    get_wallet_balance,
-    provision_wallet,
-)
-
-from apps.ledger.services import (
-    get_account_balance,
-    post_journal_transaction,
-)
+from apps.payments.services import process_deposit, process_transfer
+from apps.wallets.services import get_wallet_balance, provision_wallet
 
 
 @pytest.fixture
-def wallet_setup(db):
-    user = User.objects.create_user(
-        email="alice@example.com",
-        password="TestPassword123!",
+def balance_environment(db):
+    User = get_user_model()
+
+    admin = User.objects.create_user(
+        email="admin-balance@example.com",
+        password="test-password",
+        is_staff=True,
     )
 
-    wallet = provision_wallet(user=user)
+    alice = User.objects.create_user(
+        email="alice-balance@example.com",
+        password="test-password",
+    )
+
+    bob = User.objects.create_user(
+        email="bob-balance@example.com",
+        password="test-password",
+    )
+
+    alice_wallet = provision_wallet(user=alice)
+    bob_wallet = provision_wallet(user=bob)
 
     clearing_account = LedgerAccount.objects.create(
         account_code="SYS-CLR-INR",
         name="Settlement Clearing",
         account_type=LedgerAccount.AccountType.ASSET,
+        currency=LedgerAccount.Currency.INR,
         is_system=True,
+        status=LedgerAccount.Status.ACTIVE,
     )
 
-    return user, wallet, clearing_account
+    return {
+        "admin": admin,
+        "alice": alice,
+        "bob": bob,
+        "alice_wallet": alice_wallet,
+        "bob_wallet": bob_wallet,
+        "clearing_account": clearing_account,
+    }
 
 
-def post_deposit(user, wallet, clearing_account, amount):
-    payment = Payment.objects.create(
-        initiated_by=user,
-        payment_type=Payment.PaymentType.DEPOSIT,
+def test_empty_wallet_has_zero_balance(balance_environment):
+    wallet = balance_environment["alice_wallet"]
+
+    assert get_wallet_balance(wallet=wallet) == Decimal("0.00")
+
+
+def test_deposit_increases_wallet_and_clearing_balances(
+    balance_environment,
+):
+    admin = balance_environment["admin"]
+    wallet = balance_environment["alice_wallet"]
+    clearing_account = balance_environment["clearing_account"]
+
+    process_deposit(
+        initiated_by=admin,
         destination_wallet=wallet,
-        amount=amount,
+        amount=Decimal("250.00"),
+        idempotency_key="balance-test-deposit-001",
     )
 
-    return post_journal_transaction(
-        payment_id=payment.pk,
-        entries=[
-            {
-                "ledger_account_id": clearing_account.pk,
-                "entry_type": JournalEntry.EntryType.DEBIT,
-                "amount": amount,
-            },
-            {
-                "ledger_account_id": wallet.ledger_account.pk,
-                "entry_type": JournalEntry.EntryType.CREDIT,
-                "amount": amount,
-            },
-        ],
+    assert get_wallet_balance(wallet=wallet) == Decimal("250.00")
+
+    assert (
+        get_account_balance(account=clearing_account)
+        == Decimal("250.00")
     )
 
 
-@pytest.mark.django_db
-def test_empty_wallet_has_zero_balance(wallet_setup):
-    user, wallet, clearing_account = wallet_setup
-
-    balance = get_wallet_balance(wallet=wallet)
-
-    assert balance == Decimal("0.00")
-
-
-@pytest.mark.django_db
-def test_deposit_increases_wallet_balance(wallet_setup):
-    user, wallet, clearing_account = wallet_setup
-
-    post_deposit(
-        user,
-        wallet,
-        clearing_account,
-        Decimal("1000.00"),
-    )
-
-    assert get_wallet_balance(wallet=wallet) == Decimal("1000.00")
-
-    assert get_account_balance(
-        account=clearing_account
-    ) == Decimal("1000.00")
-
-
-@pytest.mark.django_db
-def test_unposted_entries_are_excluded_from_balance(wallet_setup):
-    user, wallet, clearing_account = wallet_setup
+def test_draft_journal_entries_are_excluded_from_balance(
+    balance_environment,
+):
+    admin = balance_environment["admin"]
+    wallet = balance_environment["alice_wallet"]
+    clearing_account = balance_environment["clearing_account"]
 
     payment = Payment.objects.create(
-        initiated_by=user,
+        initiated_by=admin,
         payment_type=Payment.PaymentType.DEPOSIT,
         destination_wallet=wallet,
-        amount=Decimal("500.00"),
+        amount=Decimal("100.00"),
+        currency=Payment.Currency.INR,
+        status=Payment.Status.PENDING,
     )
 
     journal = JournalTransaction.objects.create(
@@ -114,62 +110,45 @@ def test_unposted_entries_are_excluded_from_balance(wallet_setup):
         journal_transaction=journal,
         ledger_account=clearing_account,
         entry_type=JournalEntry.EntryType.DEBIT,
-        amount=Decimal("500.00"),
+        amount=Decimal("100.00"),
     )
 
     JournalEntry.objects.create(
         journal_transaction=journal,
         ledger_account=wallet.ledger_account,
         entry_type=JournalEntry.EntryType.CREDIT,
-        amount=Decimal("500.00"),
+        amount=Decimal("100.00"),
     )
 
+    # Neither account balance should include unposted entries.
     assert get_wallet_balance(wallet=wallet) == Decimal("0.00")
 
-
-@pytest.mark.django_db
-def test_transfer_updates_both_wallet_balances(wallet_setup):
-    alice, alice_wallet, clearing_account = wallet_setup
-
-    bob = User.objects.create_user(
-        email="bob@example.com",
-        password="TestPassword123!",
+    assert (
+        get_account_balance(account=clearing_account)
+        == Decimal("0.00")
     )
 
-    bob_wallet = provision_wallet(user=bob)
 
-    # First, Alice deposits ₹500.
-    post_deposit(
-        alice,
-        alice_wallet,
-        clearing_account,
-        Decimal("500.00"),
+def test_transfer_changes_both_wallet_balances(balance_environment):
+    admin = balance_environment["admin"]
+    alice = balance_environment["alice"]
+    alice_wallet = balance_environment["alice_wallet"]
+    bob_wallet = balance_environment["bob_wallet"]
+
+    process_deposit(
+        initiated_by=admin,
+        destination_wallet=alice_wallet,
+        amount=Decimal("500.00"),
+        idempotency_key="balance-test-funding-001",
     )
 
-    # Alice transfers ₹150 to Bob.
-    payment = Payment.objects.create(
+    process_transfer(
         initiated_by=alice,
-        payment_type=Payment.PaymentType.TRANSFER,
         source_wallet=alice_wallet,
         destination_wallet=bob_wallet,
-        amount=Decimal("150.00"),
+        amount=Decimal("200.00"),
+        idempotency_key="balance-test-transfer-001",
     )
 
-    post_journal_transaction(
-        payment_id=payment.pk,
-        entries=[
-            {
-                "ledger_account_id": alice_wallet.ledger_account.pk,
-                "entry_type": JournalEntry.EntryType.DEBIT,
-                "amount": Decimal("150.00"),
-            },
-            {
-                "ledger_account_id": bob_wallet.ledger_account.pk,
-                "entry_type": JournalEntry.EntryType.CREDIT,
-                "amount": Decimal("150.00"),
-            },
-        ],
-    )
-
-    assert get_wallet_balance(wallet=alice_wallet) == Decimal("350.00")
-    assert get_wallet_balance(wallet=bob_wallet) == Decimal("150.00")
+    assert get_wallet_balance(wallet=alice_wallet) == Decimal("300.00")
+    assert get_wallet_balance(wallet=bob_wallet) == Decimal("200.00")

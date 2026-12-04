@@ -1,4 +1,6 @@
 from decimal import Decimal
+import hashlib
+import json
 
 from django.db import transaction
 
@@ -6,8 +8,96 @@ from apps.ledger.models import JournalEntry, LedgerAccount
 from apps.ledger.services import post_journal_transaction, get_account_balance
 from apps.wallets.models import Wallet
 from apps.wallets.services import get_wallet_balance
-from apps.payments.models import Payment
+from apps.payments.models import Payment, IdempotencyRecord
 
+
+def _validate_idempotency_key(key):
+    if not isinstance(key, str):
+        raise TypeError("Idempotency key must be a string.")
+
+    key = key.strip()
+
+    if not key:
+        raise ValueError("Idempotency key cannot be empty.")
+
+    if len(key) > 128:
+        raise ValueError("Idempotency key cannot exceed 128 characters.")
+
+    return key
+
+
+def _generate_request_hash(
+    *,
+    operation,
+    amount,
+    currency,
+    source_wallet_id=None,
+    destination_wallet_id=None,
+):
+    payload = {
+        "operation": operation,
+        "amount": format(amount, ".2f"),
+        "currency": currency,
+        "source_wallet_id": (
+            str(source_wallet_id) if source_wallet_id else None
+        ),
+        "destination_wallet_id": (
+            str(destination_wallet_id) if destination_wallet_id else None
+        ),
+    }
+
+    serialized = json.dumps(
+        payload,
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+
+    return hashlib.sha256(serialized.encode()).hexdigest()
+
+
+def _reserve_idempotency_record(
+    *,
+    initiated_by,
+    idempotency_key,
+    operation,
+    amount,
+    currency,
+    source_wallet_id=None,
+    destination_wallet_id=None,
+):
+    key = _validate_idempotency_key(idempotency_key)
+
+    request_hash = _generate_request_hash(
+        operation=operation,
+        amount=amount,
+        currency=currency,
+        source_wallet_id=source_wallet_id,
+        destination_wallet_id=destination_wallet_id,
+    )
+
+    record, created = IdempotencyRecord.objects.get_or_create(
+        initiated_by=initiated_by,
+        key=key,
+        defaults={
+            "request_hash": request_hash,
+        },
+    )
+
+    if not created:
+        if record.request_hash != request_hash:
+            raise ValueError(
+                "This idempotency key has already been used "
+                "for a different request."
+            )
+
+        if record.payment_id is None:
+            raise RuntimeError(
+                "Idempotency record exists without an associated payment."
+            )
+
+        return record, record.payment
+
+    return record, None
 
 @transaction.atomic
 def process_transfer(
@@ -16,6 +106,7 @@ def process_transfer(
     source_wallet,
     destination_wallet,
     amount,
+    idempotency_key,
 ):
     """
     Process a peer-to-peer wallet transfer.
@@ -86,6 +177,20 @@ def process_transfer(
     if source_wallet.currency != destination_wallet.currency:
         raise ValueError("Wallet currencies do not match.")
 
+
+    record, existing_payment = _reserve_idempotency_record(
+        initiated_by=initiated_by,
+        idempotency_key=idempotency_key,
+        operation=Payment.PaymentType.TRANSFER,
+        amount=amount,
+        currency=source_account.currency,
+        source_wallet_id=source_wallet.pk,
+        destination_wallet_id=destination_wallet.pk,
+    )
+
+    if existing_payment is not None:
+        return existing_payment
+
     # 7. Check the sender's available balance.
     available_balance = get_wallet_balance(wallet=source_wallet)
 
@@ -124,6 +229,9 @@ def process_transfer(
     )
 
     payment.refresh_from_db()
+
+    record.payment = payment
+    record.save(update_fields=["payment"])
 
     return payment
 
@@ -206,7 +314,7 @@ def _validate_clearing_account(account):
 
 
 @transaction.atomic
-def process_deposit(*, initiated_by, destination_wallet, amount):
+def process_deposit(*, initiated_by, destination_wallet, amount, idempotency_key):
     """
     Process an administratively initiated simulated deposit.
     """
@@ -235,6 +343,18 @@ def process_deposit(*, initiated_by, destination_wallet, amount):
 
     _validate_customer_account(customer_account)
     _validate_clearing_account(clearing_account)
+
+    record, existing_payment = _reserve_idempotency_record(
+        initiated_by=initiated_by,
+        idempotency_key=idempotency_key,
+        operation=Payment.PaymentType.DEPOSIT,
+        amount=amount,
+        currency=customer_account.currency,
+        destination_wallet_id=wallet.pk,
+    )
+
+    if existing_payment is not None:
+        return existing_payment
 
     # Create the payment.
     payment = Payment.objects.create(
@@ -267,11 +387,14 @@ def process_deposit(*, initiated_by, destination_wallet, amount):
 
     payment.refresh_from_db()
 
+    record.payment = payment
+    record.save(update_fields=["payment"])
+
     return payment
 
 
 @transaction.atomic
-def process_withdrawal(*, initiated_by, source_wallet, amount):
+def process_withdrawal(*, initiated_by, source_wallet, amount, idempotency_key):
     """
     Process a simulated withdrawal from a customer's wallet.
     """
@@ -303,6 +426,18 @@ def process_withdrawal(*, initiated_by, source_wallet, amount):
 
     _validate_customer_account(customer_account)
     _validate_clearing_account(clearing_account)
+
+    record, existing_payment = _reserve_idempotency_record(
+        initiated_by=initiated_by,
+        idempotency_key=idempotency_key,
+        operation=Payment.PaymentType.WITHDRAWAL,
+        amount=amount,
+        currency=customer_account.currency,
+        source_wallet_id=wallet.pk,
+    )
+
+    if existing_payment is not None:
+        return existing_payment
 
     # Check the customer's available balance.
     wallet_balance = get_account_balance(
@@ -350,6 +485,9 @@ def process_withdrawal(*, initiated_by, source_wallet, amount):
     )
 
     payment.refresh_from_db()
+
+    record.payment = payment
+    record.save(update_fields=["payment"])
 
     return payment
 
