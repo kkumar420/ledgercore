@@ -119,3 +119,44 @@ class Payment(models.Model):
 
     def __str__(self):
         return f"{self.reference} - {self.payment_type}"
+
+
+
+class IdempotencyRecord(models.Model):
+    id = models.UUIDField(
+        primary_key=True,
+        default=uuid.uuid4,
+        editable=False,
+    )
+
+    initiated_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.PROTECT,
+        related_name="idempotency_records",
+    )
+
+    key = models.CharField(max_length=128)
+
+    request_hash = models.CharField(max_length=64)
+
+    payment = models.OneToOneField(
+        Payment,
+        on_delete=models.PROTECT,
+        related_name="idempotency_record",
+        null=True,
+        blank=True,
+    )
+
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=["initiated_by", "key"],
+                name="uniq_idem_user_key",
+            ),
+        ]
+        ordering = ["-created_at"]
+
+    def __str__(self):
+        return f"{self.initiated_by_id} - {self.key}"
