@@ -3,8 +3,10 @@ import hashlib
 import json
 
 from django.db import transaction
+from django.db.models import Q
+from django.utils import timezone
 
-from apps.ledger.models import JournalEntry, LedgerAccount
+from apps.ledger.models import JournalEntry, JournalTransaction, LedgerAccount
 from apps.ledger.services import post_journal_transaction, get_account_balance
 from apps.wallets.models import Wallet
 from apps.wallets.services import get_wallet_balance
@@ -488,6 +490,201 @@ def process_withdrawal(*, initiated_by, source_wallet, amount, idempotency_key):
 
     record.payment = payment
     record.save(update_fields=["payment"])
+
+    return payment
+
+
+@transaction.atomic
+def reverse_payment(*, initiated_by, payment_id, reason):
+    # 1. Validate authorisation.
+    if not initiated_by.is_active or not initiated_by.is_staff:
+        raise PermissionError(
+            "Only active staff members can reverse payments."
+        )
+
+    if not isinstance(reason, str):
+        raise TypeError("Reversal reason must be a string.")
+
+    reason = reason.strip()
+
+    if not reason:
+        raise ValueError("A reversal reason is required.")
+
+    # 2. Retrieve and lock the payment.
+    try:
+        payment = Payment.objects.select_for_update().get(
+            pk=payment_id
+        )
+    except Payment.DoesNotExist:
+        raise ValueError("Payment does not exist.")
+
+    if payment.status != Payment.Status.COMPLETED:
+        raise ValueError("Only completed payments can be reversed.")
+
+    # 3. Retrieve and lock the original journal transaction.
+    try:
+        original_journal = JournalTransaction.objects.select_for_update().get(
+            payment=payment,
+            kind=JournalTransaction.Kind.ORIGINAL,
+        )
+    except JournalTransaction.DoesNotExist:
+        raise ValueError(
+            "The original journal transaction does not exist."
+        )
+
+    if original_journal.status != JournalTransaction.Status.POSTED:
+        raise ValueError(
+            "The original journal transaction is not posted."
+        )
+
+    if JournalTransaction.objects.filter(
+        payment=payment,
+        kind=JournalTransaction.Kind.REVERSAL,
+    ).exists():
+        raise ValueError("This payment has already been reversed.")
+
+    # 4. Lock the wallets involved in this payment.
+    wallet_ids = {
+        wallet_id
+        for wallet_id in (
+            payment.source_wallet_id,
+            payment.destination_wallet_id,
+        )
+        if wallet_id is not None
+    }
+
+    locked_wallets = list(
+        Wallet.objects.select_for_update()
+        .filter(pk__in=wallet_ids)
+        .order_by("pk")
+    )
+
+    if len(locked_wallets) != len(wallet_ids):
+        raise ValueError("One or more payment wallets do not exist.")
+
+    # 5. Retrieve the original journal entries.
+    original_entries = list(
+        JournalEntry.objects.filter(
+            journal_transaction=original_journal,
+        ).order_by("ledger_account_id", "pk")
+    )
+
+    if len(original_entries) < 2:
+        raise ValueError(
+            "The original journal transaction has invalid entries."
+        )
+
+    # 6. Lock every ledger account involved.
+    account_ids = {
+        entry.ledger_account_id for entry in original_entries
+    }
+
+    locked_accounts = list(
+        LedgerAccount.objects.select_for_update()
+        .filter(pk__in=account_ids)
+        .order_by("pk")
+    )
+
+    if len(locked_accounts) != len(account_ids):
+        raise ValueError("One or more ledger accounts do not exist.")
+
+    accounts_by_id = {
+        account.pk: account for account in locked_accounts
+    }
+
+    # 7. Prepare the compensating entries.
+    reversal_entries = []
+
+    reversal_totals = {
+        account_id: {
+            "debits": Decimal("0.00"),
+            "credits": Decimal("0.00"),
+        }
+        for account_id in account_ids
+    }
+
+    for entry in original_entries:
+        if entry.entry_type == JournalEntry.EntryType.DEBIT:
+            reversal_type = JournalEntry.EntryType.CREDIT
+            reversal_totals[entry.ledger_account_id]["credits"] += (
+                entry.amount
+            )
+        else:
+            reversal_type = JournalEntry.EntryType.DEBIT
+            reversal_totals[entry.ledger_account_id]["debits"] += (
+                entry.amount
+            )
+
+        reversal_entries.append(
+            JournalEntry(
+                ledger_account_id=entry.ledger_account_id,
+                entry_type=reversal_type,
+                amount=entry.amount,
+            )
+        )
+
+    # 8. Check that the reversal won't create negative normal balances.
+    for account_id, totals in reversal_totals.items():
+        account = accounts_by_id[account_id]
+
+        current_balance = get_account_balance(account=account)
+
+        if account.account_type in (
+            LedgerAccount.AccountType.ASSET,
+            LedgerAccount.AccountType.EXPENSE,
+        ):
+            balance_change = totals["debits"] - totals["credits"]
+        else:
+            balance_change = totals["credits"] - totals["debits"]
+
+        projected_balance = current_balance + balance_change
+
+        if projected_balance < 0:
+            raise ValueError(
+                f"Reversal would make ledger account "
+                f"{account.account_code} negative."
+            )
+
+    # 9. Create a new reversal journal transaction.
+    reversal_journal = JournalTransaction.objects.create(
+        payment=payment,
+        kind=JournalTransaction.Kind.REVERSAL,
+        status=JournalTransaction.Status.DRAFT,
+        reverses=original_journal,
+    )
+
+    # 10. Attach the entries to the reversal transaction.
+    for entry in reversal_entries:
+        entry.journal_transaction = reversal_journal
+        entry.ledger_account = accounts_by_id[
+            entry.ledger_account_id
+        ]
+
+    JournalEntry.objects.bulk_create(reversal_entries)
+
+    # 11. Mark the reversal journal as posted.
+    reversal_journal.status = JournalTransaction.Status.POSTED
+    reversal_journal.posted_at = timezone.now()
+
+    reversal_journal.save(
+        update_fields=["status", "posted_at"]
+    )
+
+    # 12. Update the original payment's reversal information.
+    payment.status = Payment.Status.REVERSED
+    payment.reversed_by = initiated_by
+    payment.reversal_reason = reason
+    payment.reversed_at = timezone.now()
+
+    payment.save(
+        update_fields=[
+            "status",
+            "reversed_by",
+            "reversal_reason",
+            "reversed_at",
+            "updated_at",
+        ]
+    )
 
     return payment
 

@@ -85,6 +85,24 @@ class Payment(models.Model):
     updated_at = models.DateTimeField(auto_now=True)
     completed_at = models.DateTimeField(null=True, blank=True)
 
+    reversed_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.PROTECT,
+        related_name="reversed_payments",
+        null=True,
+        blank=True,
+    )
+
+    reversal_reason = models.TextField(
+        blank=True,
+        default="",
+    )
+
+    reversed_at = models.DateTimeField(
+        null=True,
+        blank=True,
+    )
+
     class Meta:
         ordering = ["-created_at"]
         constraints = [
