@@ -33,3 +33,6 @@ media/
 
 # Local development scripts
 /scripts/
+
+# Local API request credentials
+requests.http

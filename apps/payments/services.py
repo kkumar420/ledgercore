@@ -689,3 +689,28 @@ def reverse_payment(*, initiated_by, payment_id, reason):
     return payment
 
 
+def get_user_transaction_history(*, user):
+    """
+    Return all payments involving the user's wallet.
+
+    Results are ordered from newest to oldest.
+    """
+
+    if user is None or not user.is_authenticated:
+        raise PermissionError(
+            "Authentication is required to view transaction history."
+        )
+
+    return (
+        Payment.objects.filter(
+            Q(source_wallet__user_id=user.pk)
+            | Q(destination_wallet__user_id=user.pk)
+        )
+        .select_related(
+            "source_wallet",
+            "destination_wallet",
+            "initiated_by",
+            "reversed_by",
+        )
+        .order_by("-created_at", "-pk")
+    )
