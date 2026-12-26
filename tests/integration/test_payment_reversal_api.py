@@ -484,5 +484,4 @@ def test_reversal_of_nonexistent_payment_is_rejected(
         format="json",
     )
 
-    # The current view maps the service's ValueError to HTTP 400.
-    assert response.status_code == status.HTTP_400_BAD_REQUEST
+    assert response.status_code == status.HTTP_404_NOT_FOUND

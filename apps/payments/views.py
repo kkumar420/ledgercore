@@ -2,7 +2,7 @@ from rest_framework.generics import ListAPIView
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.pagination import PageNumberPagination
 from rest_framework import serializers, status
-from rest_framework.exceptions import PermissionDenied
+from rest_framework.exceptions import PermissionDenied, NotFound
 from rest_framework.permissions import IsAuthenticated, IsAdminUser
 from rest_framework.response import Response
 from rest_framework.views import APIView
@@ -172,12 +172,17 @@ class PaymentReversalView(APIView):
                 payment_id=payment_id,
                 reason=serializer.validated_data["reason"],
             )
+
+        except Payment.DoesNotExist as exc:
+            raise NotFound("Payment does not exist.") from exc
+
         except PermissionError as exc:
             raise PermissionDenied(str(exc))
+
         except ValueError as exc:
-            raise serializers.ValidationError(
-                {"detail": str(exc)}
-            )
+            raise serializers.ValidationError({
+                "detail": str(exc)
+            })
 
         return Response(
             TransactionHistorySerializer(payment).data,
