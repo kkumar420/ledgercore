@@ -511,12 +511,10 @@ def reverse_payment(*, initiated_by, payment_id, reason):
         raise ValueError("A reversal reason is required.")
 
     # 2. Retrieve and lock the payment.
-    try:
-        payment = Payment.objects.select_for_update().get(
-            pk=payment_id
-        )
-    except Payment.DoesNotExist:
-        raise ValueError("Payment does not exist.")
+    # Let Payment.DoesNotExist propagate to the API view.
+    payment = Payment.objects.select_for_update().get(
+        pk=payment_id
+    )
 
     if payment.status != Payment.Status.COMPLETED:
         raise ValueError("Only completed payments can be reversed.")
